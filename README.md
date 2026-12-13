@@ -28,10 +28,16 @@ The key observation is the second row. Both the tentative cursor update to `c4` 
 
 1. Read the checkpoint. If the export is complete, return immediately.
 2. Fetch outside the write transaction. Reject GraphQL errors, even when the response includes partial data. Check the page size, IDs and cursors.
-3. Update the checkpoint only if it still matches the cursor used for the request and the export is still open. If another worker advanced it, discard the entire stale response.
-4. Insert the IDs and commit. A primary key deduplicates overlapping IDs. A failed insert rolls back the whole page.
+3. Begin a transaction. Update the checkpoint only if it still matches the cursor used for the request and the export is still open. If another worker advanced it, discard the entire stale response.
+4. Insert the IDs and commit. A primary key deduplicates overlapping IDs. If an insert or commit fails, roll back the whole page.
 
-The [tests](test_export.py) also cover a stale worker returning different data, a timeout, an empty catalog, and a restart against the wrong endpoint.
+## Why explicit transactions matter
+
+With SQLite `isolation_level=None`, a Python connection context manager can leave each statement to commit separately. In the four-product example, an insert failure on D used to leave A, B and C on disk with `done=True`. A restart made zero requests and silently missed D.
+
+The [recovery tests](test_recovery.py) inject failures before each of four inserts at four page sizes in two transaction modes. All 32 cases reopen the file, check the last complete page, then resume with a different page size. A separate test holds a real read lock during commit and retries on the same writer.
+
+When calling `export()` directly, pass a dedicated, idle connection. Initialization rejects an active transaction because SQLite schema setup could commit the caller’s pending work.
 
 ## Use a compatible endpoint
 

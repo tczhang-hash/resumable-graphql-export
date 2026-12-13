@@ -1,7 +1,7 @@
 """Export product IDs from a Hygraph-style GraphQL connection into SQLite."""
 
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
 from hashlib import sha256
 import json
 import sqlite3
@@ -63,6 +63,9 @@ def parse_page(payload, after, first):
 
 
 def initialize(db, source):
+    # executescript can implicitly commit pending work in the caller's connection.
+    if db.in_transaction:
+        raise ValueError("Use an idle connection with no active transaction")
     db.executescript("""
         CREATE TABLE IF NOT EXISTS products (id TEXT PRIMARY KEY NOT NULL);
         CREATE TABLE IF NOT EXISTS checkpoint (
@@ -80,10 +83,24 @@ def initialize(db, source):
             raise ValueError("Different endpoint or query. Use a fresh database.")
 
 
+@contextmanager
+def page_transaction(db):
+    """Group writes even when the connection disables implicit transactions."""
+    db.execute("BEGIN")
+    try:
+        yield
+        # A reader can block COMMIT after every insert has succeeded.
+        db.execute("COMMIT")
+    except BaseException:
+        if db.in_transaction:  # Some SQLite errors already roll back the transaction.
+            db.execute("ROLLBACK")
+        raise
+
+
 def save_page(db, after, page):
     # The conditional update and all inserts share a transaction. A stale
     # response loses the update and must not contribute even a single ID.
-    with db:
+    with page_transaction(db):
         updated = db.execute(
             "UPDATE checkpoint SET cursor = ?, done = ? "
             "WHERE singleton = 1 AND cursor IS ? AND done = 0",
